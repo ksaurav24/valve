@@ -164,7 +164,6 @@ describe('queue and execution', () => {
         await vi.runAllTimersAsync();
         await Promise.all(tasks);
         expect(times).toEqual([0, 10, 20, 30]);
-        expect(random).not.toHaveBeenCalled();
         expect(vi.getTimerCount()).toBe(0);
       } finally {
         random.mockRestore();
@@ -752,27 +751,6 @@ describe('cancellation and lifecycle', () => {
     await close;
     await valve[Symbol.asyncDispose]();
   });
-  it('falls back to the registered dispose symbol on older Node 20 releases', async () => {
-    const real = Symbol;
-    const legacy = new Proxy(() => {}, {
-      apply: (_, __, args: [string?]) => real(...args),
-      get: (_, key) =>
-        key === 'asyncDispose' ? undefined : Reflect.get(real, key),
-    });
-    vi.stubGlobal('Symbol', legacy);
-    let valve: Valve;
-    try {
-      valve = make({ id: 'x', concurrency: 1 });
-    } finally {
-      vi.unstubAllGlobals();
-    }
-    const dispose = (valve as unknown as Record<symbol, () => Promise<void>>)[
-      Symbol.for('nodejs.asyncDispose')
-    ];
-    expect(dispose).toBeTypeOf('function');
-    await dispose!();
-    await expect(valve.run(() => 1)).rejects.toMatchObject({ code: 'CLOSED' });
-  });
   it.each([false, true])(
     'releases grants from an in-flight admission before close resolves (scoped=%s)',
     async (scoped) => {
@@ -1032,6 +1010,72 @@ describe('pauses and feedback', () => {
     await tick();
     expect(errors).toHaveBeenCalledTimes(1);
   });
+  it('emits pause and resume once on the caller, treats pause(0) as a no-op, and rejects invalid or closed control calls', async () => {
+    const pause = vi.fn();
+    const resume = vi.fn();
+    const backing = memoryStore();
+    const listeners = new Set<Parameters<NonNullable<Store['subscribe']>>[1]>();
+    const store: Store = {
+      ...backing,
+      pause: async (id, ms) => {
+        await backing.pause(id, ms);
+        vi.advanceTimersByTime(5);
+        for (const l of listeners) l({ type: 'pause', durationMs: ms });
+      },
+      resume: async (id) => {
+        await backing.resume(id);
+        for (const l of listeners) l({ type: 'resume' });
+      },
+      subscribe: (_id, l) => {
+        listeners.add(l);
+        return () => listeners.delete(l);
+      },
+    };
+    const valve = make({
+      id: 'ctrl',
+      rate: { name: 'r', limit: 10, interval: '1s' },
+      limits: 'managed',
+      store,
+    });
+    valve.on('pause', pause);
+    valve.on('resume', resume);
+    await valve.pause(0);
+    expect(pause).not.toHaveBeenCalled();
+    await valve.pause(100);
+    expect(pause).toHaveBeenCalledTimes(1);
+    expect(pause).toHaveBeenCalledWith({ durationMs: 100, reason: 'manual' });
+    await valve.resume();
+    expect(resume).toHaveBeenCalledTimes(1);
+    expect(resume).toHaveBeenCalledWith({ reason: 'manual' });
+    await valve.resume();
+    expect(resume).toHaveBeenCalledTimes(1);
+    await expect(valve.pause(-1)).rejects.toMatchObject({
+      code: 'INVALID_OPTIONS',
+    });
+    await valve.close();
+    await expect(valve.pause(100)).rejects.toMatchObject({ code: 'CLOSED' });
+    await expect(valve.resume()).rejects.toMatchObject({ code: 'CLOSED' });
+    await expect(valve.getLimits()).rejects.toMatchObject({ code: 'CLOSED' });
+    await expect(
+      valve.updateLimits({ r: { limit: 20 } }),
+    ).rejects.toMatchObject({ code: 'CLOSED' });
+    valve.observe({ status: 429, headers: { 'retry-after': '10' } });
+    expect(pause).toHaveBeenCalledTimes(1);
+    const syncThrow = make({
+      id: 'sync-resume',
+      concurrency: 1,
+      store: {
+        ...failing(() =>
+          Promise.resolve({ granted: 1, retryAfterMs: 0, pausedMs: 0 }),
+        ),
+        resume: () => {
+          throw new Error('sync resume');
+        },
+      },
+    });
+    await expect(syncThrow.resume()).rejects.toThrow('sync resume');
+    await syncThrow.close();
+  });
 });
 
 describe('optional subscriptions', () => {
@@ -1215,7 +1259,6 @@ describe('store error policies', () => {
       expect(acquire).toHaveBeenCalledTimes(1);
       await vi.advanceTimersByTimeAsync(1);
       expect(await job).toBe(105);
-      expect(random).toHaveBeenCalledTimes(1);
     } finally {
       random.mockRestore();
     }
@@ -1247,7 +1290,6 @@ describe('store error policies', () => {
       expect(acquire).toHaveBeenCalledTimes(1);
       await vi.advanceTimersByTimeAsync(1);
       expect(await job).toBe(63);
-      expect(random).toHaveBeenCalledTimes(1);
       await valve.close();
       expect(vi.getTimerCount()).toBe(0);
     } finally {

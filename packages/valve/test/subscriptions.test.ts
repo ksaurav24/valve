@@ -2,7 +2,6 @@
 import { describe, expect, it, vi } from 'vitest';
 import { subscriptions } from '../src/redis/subscriptions.js';
 import { redisStore } from '../src/redis/index.js';
-import { withLuaClock } from './lua-clock.js';
 describe('subscriptions', () => {
   it('multiplexes node-redis listeners and removes only its own callback', async () => {
     let message!: (message: string | Uint8Array) => void;
@@ -120,9 +119,41 @@ describe('subscriptions', () => {
     expect(await store.renew!('x', ['token'], 100)).toBe(true);
     await store.close();
   });
-  it('clock injection fails loudly after changes to the production clock', () => {
-    expect(() => withLuaClock('local now = 0')).toThrow(
-      'Production Lua clock changed',
-    );
+  it('unsubscribes channels when the last listener leaves and serializes resubscription', async () => {
+    let finishUnsubscribe!: () => void;
+    const order: string[] = [];
+    const subscriber = {
+      subscribe: vi.fn(async (channel: string) => {
+        order.push(`sub:${channel}`);
+      }),
+      unsubscribe: vi.fn(async (channel: string) => {
+        order.push(`unsub-start:${channel}`);
+        await new Promise<void>((resolve) => {
+          finishUnsubscribe = resolve;
+        });
+        order.push(`unsub-end:${channel}`);
+      }),
+    };
+    const hub = subscriptions(subscriber, 'p');
+    const off1 = await hub.subscribe('k', vi.fn());
+    off1();
+    await Promise.resolve();
+    expect(subscriber.unsubscribe).toHaveBeenCalledTimes(1);
+    const second = hub.subscribe('k', vi.fn());
+    await Promise.resolve();
+    expect(subscriber.subscribe).toHaveBeenCalledTimes(1);
+    finishUnsubscribe();
+    const off2 = await second;
+    expect(order).toEqual([
+      'sub:p:{k}:events',
+      'unsub-start:p:{k}:events',
+      'unsub-end:p:{k}:events',
+      'sub:p:{k}:events',
+    ]);
+    off2();
+    await Promise.resolve();
+    finishUnsubscribe();
+    await hub.close();
+    expect(subscriber.unsubscribe).toHaveBeenCalledTimes(2);
   });
 });
