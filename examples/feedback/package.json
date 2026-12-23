@@ -8,9 +8,9 @@
   },
   "dependencies": {
     "valvejs": "workspace:*",
-    "ioredis": "5.11.1"
+    "ioredis": "6.2.0"
   },
   "devDependencies": {
-    "tsx": "4.23.15"
+    "tsx": "4.23.16"
   }
 }
